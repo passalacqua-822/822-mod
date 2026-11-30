@@ -1,0 +1,79 @@
+name: Build 822.MOD
+
+on:
+  push:
+    branches: [main, verif]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ffmpeg (Apple Silicon + Intel)
+        run: |
+          mkdir -p build dl
+          for ARCH in arm64 amd64; do
+            curl -fsSL -o dl/ffmpeg-$ARCH.zip \
+              "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$ARCH/release/ffmpeg.zip"
+            rm -rf dl/$ARCH && mkdir dl/$ARCH
+            unzip -q dl/ffmpeg-$ARCH.zip -d dl/$ARCH
+          done
+          cp dl/arm64/ffmpeg build/ffmpeg-arm64
+          cp dl/amd64/ffmpeg build/ffmpeg-x86_64
+          chmod +x build/ffmpeg-*
+          build/ffmpeg-arm64 -hide_banner -encoders | grep -q libx264
+
+      - name: Build app
+        run: |
+          chmod +x build.sh
+          VERSION="1.0.${{ github.run_number }}" ./build.sh
+
+      - name: Screenshots of every screen (interface check)
+        if: github.ref == 'refs/heads/verif'
+        run: |
+          BIN="build/822.MOD.app/Contents/MacOS/822.MOD"
+          "$BIN" --snapshot "$PWD/snapshots" &
+          PID=$!
+          for i in $(seq 1 90); do kill -0 $PID 2>/dev/null || break; sleep 1; done
+          kill $PID 2>/dev/null || true
+          ls -la snapshots
+
+      - name: Store screenshots for review (check branch only)
+        if: github.ref == 'refs/heads/verif'
+        run: |
+          mkdir -p /tmp/caps && cp snapshots/*.png /tmp/caps/
+          git config user.name "github-actions" && git config user.email "actions@github.com"
+          git checkout --orphan captures && git rm -rfq . && rm -rf build dl snapshots
+          cp /tmp/caps/*.png . && git add *.png && git commit -qm "captures"
+          git push -f origin captures
+
+      - name: Publish download (release "latest")
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest build/822.MOD.zip \
+            --title "822.MOD (dernière version)" \
+            --notes "Télécharge 822.MOD.zip, décompresse-le et glisse 822.MOD dans Applications."
+
+      - name: Keep only this version (remove check branches and older builds)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for b in verif captures; do git push origin --delete "$b" 2>/dev/null || true; done
+          for id in $(gh api "repos/$REPO/actions/runs?per_page=100" --jq '.workflow_runs[].id'); do
+            [ "$id" = "${{ github.run_id }}" ] || gh api -X DELETE "repos/$REPO/actions/runs/$id" || true
+          done
